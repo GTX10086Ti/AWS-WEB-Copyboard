@@ -1,0 +1,341 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: "Personal Pasteboard - S3 + API Gateway + Python Lambda (No CloudFront, No Route53)"
+
+Parameters:
+  SecretPrefix:
+    Type: String
+    Default: mySecret123
+    Description: Secret prefix for URLs (e.g., /mySecret123/abc)
+  StageName:
+    Type: String
+    Default: v1
+    Description: API Gateway stage name
+
+Resources:
+  # ========== S3 Bucket for Static Website ==========
+  WebsiteBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebsiteBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowApiGatewayGetObject
+            Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: "s3:GetObject"
+            Resource: !Sub "${WebsiteBucket.Arn}/*"
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*"
+
+  # ========== DynamoDB Table ==========
+  PastesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Pastes"
+      AttributeDefinitions:
+        - AttributeName: paste_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: paste_id
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      BillingMode: PAY_PER_REQUEST
+
+  # ========== IAM Role for Lambda ==========
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                Resource: !GetAtt PastesTable.Arn
+
+  # ========== IAM Role for API Gateway to access S3 ==========
+  ApiGatewayS3Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: S3GetObjectAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "${WebsiteBucket.Arn}/*"
+
+  # ========== Python Lambda Function ==========
+  PasteLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-Handler"
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Environment:
+        Variables:
+          SECRET_PREFIX: !Ref SecretPrefix
+          PASTES_TABLE: !Ref PastesTable
+          INDEX_URL: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+      Code:
+        ZipFile: |
+          import json
+          import random
+          import string
+          import time
+          import boto3
+          from botocore.exceptions import ClientError
+
+          dynamodb = boto3.resource('dynamodb')
+          table = dynamodb.Table('PASTES_TABLE_PLACEHOLDER')  # Will be replaced
+
+          def generate_id():
+              return ''.join(random.choices(string.ascii_lowercase + string.digits, k=3))
+
+          def lambda_handler(event, context):
+              import os
+              table_name = os.environ['PASTES_TABLE']
+              secret_prefix = os.environ['SECRET_PREFIX']
+              table = dynamodb.Table(table_name)
+
+              path = event.get('path', '')
+              method = event.get('httpMethod', '')
+              parts = [p for p in path.strip('/').split('/') if p]
+
+              if secret_prefix not in parts:
+                  return {
+                      'statusCode': 404,
+                      'headers': {'Access-Control-Allow-Origin': '*'},
+                      'body': json.dumps({'detail': f'Not found'})
+                  }
+
+              # Handle CORS preflight
+              if method == 'OPTIONS':
+                  return {
+                      'statusCode': 200,
+                      'headers': {
+                          'Access-Control-Allow-Origin': '*',
+                          'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
+                          'Access-Control-Allow-Headers': 'Content-Type'
+                      },
+                      'body': ''
+                  }
+
+              try:
+                  if method == 'POST':
+                      body = json.loads(event.get('body', '{}'))
+                      content = body.get('content', '')
+                      if not isinstance(content, str) or len(content) == 0 or len(content.encode('utf-8')) > 10240:
+                          return {
+                              'statusCode': 400,
+                              'headers': {'Access-Control-Allow-Origin': '*'},
+                              'body': json.dumps({'detail': 'Invalid content (max 10KB)'})
+                          }
+
+                      paste_id = generate_id()
+                      expires_at = int(time.time()) + 24 * 3600  # 24 hours
+
+                      table.put_item(
+                          Item={
+                              'paste_id': paste_id,
+                              'content': content,
+                              'expires_at': expires_at
+                          }
+                      )
+
+                      return {
+                          'statusCode': 200,
+                          'headers': {'Access-Control-Allow-Origin': '*'},
+                          'body': json.dumps({'paste_id': paste_id})
+                      }
+
+                  elif method == 'GET':
+                      if len(parts) < 2:
+                          response = {}
+                          redirect_url = os.environ['INDEX_URL']
+                          response["statusCode"]=302
+                          response["headers"]={'Location': f'{redirect_url}?SECRET_KEY_F14990A={parts[0]}'}
+                          data = {}
+                          response["body"]=json.dumps(data)
+                          return response
+
+                      paste_id = parts[1]
+                      response = table.get_item(Key={'paste_id': paste_id})
+
+                      if 'Item' not in response:
+                          return {
+                              'statusCode': 404,
+                              'headers': {'Access-Control-Allow-Origin': '*'},
+                              'body': json.dumps({'detail': 'Not found'})
+                          }
+
+                      return {
+                          'statusCode': 200,
+                          'headers': {'Access-Control-Allow-Origin': '*'},
+                          'body': json.dumps({'content': response['Item']['content']})
+                      }
+
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  return {
+                      'statusCode': 500,
+                      'headers': {'Access-Control-Allow-Origin': '*'},
+                      'body': json.dumps({'detail': 'Internal error'})
+                  }
+
+              return {
+                  'statusCode': 404,
+                  'headers': {'Access-Control-Allow-Origin': '*'},
+                  'body': json.dumps({'detail': 'Not found'})
+              }
+
+  # ========== Replace placeholder in Lambda code ==========
+  # CloudFormation doesn't support env var substitution in ZipFile, so we do it via a hack:
+  # We use a custom resource or just rely on the fact that we set table name via env.
+  # Actually, we already use os.environ['PASTES_TABLE'], so no placeholder needed!
+  # The above code is correct as-is.
+
+  # ========== API Gateway ==========
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+
+  RootGetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !GetAtt RestApi.RootResourceId
+      HttpMethod: GET
+      AuthorizationType: NONE
+      ApiKeyRequired: false
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: GET
+        Credentials: !GetAtt ApiGatewayS3Role.Arn
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:s3:path/${WebsiteBucket}/index.html"
+        PassthroughBehavior: WHEN_NO_MATCH
+        TimeoutInMillis: 29000
+        IntegrationResponses:
+          - StatusCode: "200"
+            ResponseParameters:
+              method.response.header.Content-Type: "integration.response.header.Content-Type"
+          - StatusCode: "404"
+            SelectionPattern: "404"
+            ResponseParameters:
+              method.response.header.Content-Type: "'text/plain'"
+            ResponseTemplates:
+              application/json: "Not Found"
+      MethodResponses:
+        - StatusCode: "200"
+          ResponseParameters:
+            method.response.header.Content-Type: true
+        - StatusCode: "404"
+          ResponseParameters:
+            method.response.header.Content-Type: true
+
+  ProxyResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: "{proxy+}"
+
+  ProxyMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ProxyResource
+      HttpMethod: ANY
+      AuthorizationType: NONE
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub "arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${PasteLambda.Arn}/invocations"
+
+  LambdaPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PasteLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/*/*/*"
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - RootGetMethod
+      - ProxyMethod
+    Properties:
+      RestApiId: !Ref RestApi
+      Description: "Deployment"
+
+  # Production Stage
+  ProdStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref RestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref StageName
+      Description: "Production stage"
+      CacheClusterEnabled: false
+      TracingEnabled: false
+      MethodSettings:
+        - ResourcePath: "/*"
+          HttpMethod: "*"
+          MetricsEnabled: false
+          DataTraceEnabled: false
+          CachingEnabled: false
+          CacheTtlInSeconds: 300
+          CacheDataEncrypted: false
+          ThrottlingRateLimit: 0.1
+          ThrottlingBurstLimit: 10
+
+Outputs:
+  WebsiteBucketName:
+    Description: S3 Bucket Name (private)
+    Value: !Ref WebsiteBucket
+
+  ApiInvokeUrl:
+    Description: API Gateway Invoke URL (use in index.html)
+    Value: !Sub "https://${RestApi}.execute-api.${AWS::Region}.amazonaws.com/${StageName}"
+
+  SecretPrefixUsed:
+    Description: Your secret prefix
+    Value: !Ref SecretPrefix

@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <title>F14990A's Pasteboard</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 32px 16px;
+      font-family: Arial, Helvetica, sans-serif;
+      background: #f3f6fb;
+      color: #1a2533;
+    }
+
+    .container {
+      max-width: 760px;
+      margin: 0 auto;
+      background: #ffffff;
+      border: 1px solid #dbe2ef;
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: 0 8px 24px rgba(16, 24, 40, 0.08);
+    }
+
+    h1 {
+      margin: 0 0 20px;
+      font-size: 28px;
+    }
+
+    h2 {
+      margin: 24px 0 10px;
+      font-size: 20px;
+      color: #223047;
+    }
+
+    p.helper {
+      margin: 0 0 12px;
+      color: #52627a;
+      font-size: 14px;
+    }
+
+    input,
+    textarea,
+    button {
+      width: 100%;
+      margin: 8px 0;
+      padding: 10px 12px;
+      border: 1px solid #cfd9ea;
+      border-radius: 8px;
+      font-size: 14px;
+    }
+
+    textarea,
+    input {
+      background: #fbfcff;
+    }
+
+    button {
+      cursor: pointer;
+      border: 0;
+      background: #2f67ff;
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    button:hover {
+      background: #2558e6;
+    }
+
+    .actions {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .secondary {
+      background: #e9eef9;
+      color: #1d2b40;
+    }
+
+    .secondary:hover {
+      background: #dae3f4;
+    }
+
+    .status {
+      min-height: 20px;
+      margin: 4px 0 0;
+      font-size: 14px;
+      color: #1f7a36;
+    }
+
+    pre {
+      margin-top: 10px;
+      background: #f6f8fc;
+      border: 1px solid #dbe2ef;
+      border-radius: 8px;
+      padding: 12px;
+      min-height: 80px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="container">
+    <h1>F14990A's Pasteboard</h1>
+
+    <h2>Create Paste</h2>
+    <p class="helper">Save text quickly (up to 10KB).</p>
+    <textarea id="content" rows="6" placeholder="Enter your text (max 10KB)"></textarea>
+    <button onclick="createPaste()">Save</button>
+    <p id="result" class="status"></p>
+
+    <h2>View Paste</h2>
+    <p class="helper">Enter a paste ID to fetch content.</p>
+    <input id="pasteId" type="text" placeholder="Paste ID">
+    <div class="actions">
+      <button onclick="viewPaste()">View</button>
+      <button class="secondary" onclick="copyPaste()">Copy</button>
+    </div>
+    <p id="copyStatus" class="status"></p>
+    <pre id="output"></pre>
+  </div>
+
+  <script>
+    // 获取当前URL和路径
+    const API_BASE = window.location.href.split("?")[0];
+    const urlParams = new URLSearchParams(window.location.search);
+    const SECRET_PREFIX = urlParams.get('SECRET_KEY_F14990A');
+
+    async function createPaste() {
+      const content = document.getElementById('content').value;
+      if (!content.trim()) return;
+      try {
+        const res = await fetch(`${API_BASE}/${SECRET_PREFIX}`, {
+          method: 'POST',
+          mode: 'cors',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': '1PyIgJSPEp7vLcCtbvO4SYTJemSZBKo7fYnjLDs3' },
+          body: JSON.stringify({ content: content })
+        });
+        const data = await res.json();
+        if (res.ok && data.paste_id) {
+          const fullUrl = `${API_BASE}/${SECRET_PREFIX}/${data.paste_id}`;
+          document.getElementById('result').innerText = `Saved! Query ID : ${data.paste_id}`;
+        } else {
+          document.getElementById('result').innerText = 'Error: ' + (data.detail || 'Unknown');
+        }
+      } catch (e) {
+        document.getElementById('result').innerText = 'Network error: ' + e.message;
+      }
+    }
+
+    async function viewPaste() {
+      const id = document.getElementById('pasteId').value.trim();
+      if (!id) return;
+      const res = await fetch(`${API_BASE}/${SECRET_PREFIX}/${id}`, {
+        mode: 'cors',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': '1PyIgJSPEp7vLcCtbvO4SYTJemSZBKo7fYnjLDs3' }
+      });
+      const output = document.getElementById('output');
+      if (res.ok) {
+        const data = await res.json();
+        output.textContent = data.content || '';
+        document.getElementById('copyStatus').innerText = '';
+      } else {
+        output.textContent = 'Not found or expired.';
+        document.getElementById('copyStatus').innerText = '';
+      }
+    }
+
+    async function copyPaste() {
+      const outputText = document.getElementById('output').textContent.trim();
+      const copyStatus = document.getElementById('copyStatus');
+
+      if (!outputText || outputText === 'Not found or expired.') {
+        copyStatus.innerText = 'Nothing to copy.';
+        return;
+      }
+
+      try {
+        await navigator.clipboard.writeText(outputText);
+        copyStatus.innerText = 'Copied to clipboard.';
+      } catch (e) {
+        copyStatus.innerText = 'Copy failed: ' + e.message;
+      }
+    }
+  </script>
+</body>
+
+</html>
